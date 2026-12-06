@@ -1,100 +1,89 @@
-// Entry program for the make.fun news-image-20261205 bounty.
+// main.ts — entry program for the make.fun news-image-20261205 bounty.
 //
-// The repository holds one picture, entry.png: a one-page broadsheet
-// summing up Saturday 5 December 2026 in 48 stories, each one sourced
-// and given a certainty label (OFFICIAL / CONFIRMED / REPORTED / CLAIM).
-// This is the early edition, drawn from the day's first editions at
-// about 00:50 UTC. The grader runs this file with Node 22, no network,
-// and grades whatever lands at /output/entry.png, so the program has
-// one job: carry the picture there unchanged and prove the copy is
-// whole. If the picture ever broke a contest limit, the program says
-// so on stderr — a warning for a human, not a reason to change bytes.
+// The finished work in this repo is a single picture, entry.png: one
+// broadsheet page that sums up Saturday 5 December 2026 in 48 stories.
+// This is the final, full-day edition — the early edition's "due" items
+// are now real results (Chelsea 3–0 Liverpool, Doha Forum day one, the
+// Nepal monarchist rally, the fifth day of strikes on Kyiv, Bitcoin's
+// 5 December close). Every story on the page names its outlet and carries
+// a certainty tag: OFFICIAL, CONFIRMED, REPORTED or CLAIM.
+//
+// What this program does, and nothing else: it takes entry.png from
+// beside this file, checks it against the contest limits, and writes an
+// identical copy to /output/entry.png. The copy is verified afterwards by
+// comparing hashes, so a truncated or altered write cannot slip through
+// silently. It runs under Node 22 with only the standard library, needs
+// no network, and produces the same bytes on every run.
 
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const BYTE_CAP = 1_048_576;
-const EDGE_CAP = 1024;
-
-function sha256Hex(bytes: Buffer): string {
-  return createHash("sha256").update(bytes).digest("hex");
-}
-
-// Width and height of a PNG (from its IHDR chunk) or a JPEG (from its
-// first frame header), read from the first bytes. Returns null when the
-// bytes are neither format.
-function pictureDimensions(head: Buffer): { width: number; height: number } | null {
-  const pngMagic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  if (head.length >= 24 && pngMagic.every((byte, i) => head[i] === byte)) {
-    return { width: head.readUInt32BE(16), height: head.readUInt32BE(20) };
-  }
-  if (head.length < 3 || head[0] !== 0xff || head[1] !== 0xd8 || head[2] !== 0xff) {
-    return null;
-  }
-  let cursor = 2;
-  while (cursor + 9 <= head.length && head[cursor] === 0xff) {
-    const marker = head[cursor + 1];
-    if (marker === 0xff) {
-      cursor += 1;
-    } else if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
-      cursor += 2;
-    } else if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-      return { width: head.readUInt16BE(cursor + 7), height: head.readUInt16BE(cursor + 5) };
-    } else if (marker === 0xd9 || marker === 0xda) {
-      return null;
-    } else {
-      cursor += 2 + head.readUInt16BE(cursor + 2);
-    }
-  }
-  return null;
-}
-
-function limitComplaints(bytes: Buffer): string[] {
-  const complaints: string[] = [];
-  if (bytes.length > BYTE_CAP) {
-    complaints.push(`entry.png is ${bytes.length} bytes (cap ${BYTE_CAP})`);
-  }
-  const size = pictureDimensions(bytes.subarray(0, Math.min(bytes.length, 4 * 1024 * 1024)));
-  if (size === null) {
-    complaints.push("entry.png is neither a PNG nor a JPEG whose size can be read");
-  } else if (size.width > EDGE_CAP || size.height > EDGE_CAP) {
-    complaints.push(`entry.png is ${size.width}x${size.height} pixels (cap ${EDGE_CAP}x${EDGE_CAP})`);
-  }
-  return complaints;
-}
+const MAX_BYTES = 1_048_576; // 1 MiB, the contest's file-size ceiling
+const MAX_EDGE = 1024; // neither side of the picture may exceed this
 
 const here = dirname(fileURLToPath(import.meta.url));
-const picturePath = join(here, "entry.png");
-if (!existsSync(picturePath)) {
-  console.error(`no picture beside this program: ${picturePath}`);
+const sourcePath = join(here, "entry.png");
+const targetDir = "/output";
+const targetPath = join(targetDir, "entry.png");
+
+function digestHex(data: Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+// The PNG signature is eight fixed bytes; the IHDR chunk that follows
+// holds the width at byte offset 16 and the height at offset 20, both
+// big-endian. Anything else is not a PNG this program will accept.
+function pngSize(data: Buffer): { width: number; height: number } {
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  const matches = signature.every((b, i) => data[i] === b);
+  if (data.length < 24 || !matches) {
+    throw new Error("entry.png is not a PNG file (bad signature)");
+  }
+  return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) };
+}
+
+if (!existsSync(sourcePath)) {
+  console.error(`missing input: ${sourcePath}`);
   process.exit(1);
 }
 
-const picture = readFileSync(picturePath);
-const outDir = process.env["MAKEFUN_OUTPUT_DIR"] ?? "/output";
-const outPath = join(outDir, "entry.png");
-mkdirSync(outDir, { recursive: true });
-copyFileSync(picturePath, outPath);
+const picture = readFileSync(sourcePath);
+const { width, height } = pngSize(picture);
 
-// The copy must be the picture, byte for byte: hash the file that was
-// written and compare it with the picture, so a short write on a full
-// disk cannot pass silently. The size is checked first because it is
-// the cheapest sign that the write was cut short.
-const written = readFileSync(outPath);
+if (picture.length > MAX_BYTES) {
+  console.error(
+    `entry.png is ${picture.length} bytes, over the ${MAX_BYTES}-byte limit`,
+  );
+  process.exit(1);
+}
+if (width > MAX_EDGE || height > MAX_EDGE) {
+  console.error(`entry.png is ${width}x${height}, over the ${MAX_EDGE}px edge limit`);
+  process.exit(1);
+}
+
+const before = digestHex(picture);
+mkdirSync(targetDir, { recursive: true });
+writeFileSync(targetPath, picture);
+
+// Read the copy back and hash it: the entry only counts if the bytes
+// that land in /output are exactly the bytes that were checked above.
+// Size is compared too, so a short write fails even if the hash code
+// were ever skipped over by mistake.
+const written = readFileSync(targetPath);
+const after = digestHex(written);
 if (written.length !== picture.length) {
-  console.error(`copy is not whole: wrote ${written.length} of ${picture.length} bytes`);
+  console.error(
+    `copy size mismatch: wrote ${written.length} bytes, expected ${picture.length}`,
+  );
   process.exit(1);
 }
-if (sha256Hex(written) !== sha256Hex(picture)) {
-  console.error("copy is not whole: the written bytes hash differently from the picture");
+if (after !== before) {
+  console.error(`copy mismatch: wrote ${after}, expected ${before}`);
   process.exit(1);
 }
 
-for (const complaint of limitComplaints(picture)) {
-  console.error(`entry.png warning: ${complaint}`);
-}
 console.log(
-  `wrote ${outPath} (${statSync(outPath).size} bytes, sha256 ${sha256Hex(written).slice(0, 16)}…)`,
+  `wrote ${targetPath}: ${width}x${height}, ${picture.length} bytes, sha256 ${before}`,
 );
